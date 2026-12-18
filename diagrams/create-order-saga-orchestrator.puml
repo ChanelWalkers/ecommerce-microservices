@@ -1,0 +1,98 @@
+@startuml
+title F11 - Create Order: Saga orchestration (proposed extension)
+hide footbox
+autonumber
+skinparam backgroundColor #FFFFFF
+skinparam sequence {
+  ArrowColor #245A81
+  LifeLineBorderColor #8BA6B9
+  ParticipantBorderColor #245A81
+  ParticipantBackgroundColor #EAF4FA
+  GroupBorderColor #8BA6B9
+  GroupBackgroundColor #F8FBFD
+}
+
+actor Customer
+participant "Order Service" as Order
+database "order_db" as OrderDB
+queue "Kafka\n(command/event topics)" as Kafka
+participant "Saga Orchestrator\n(proposed)" as Saga
+database "saga_db\n(proposed)" as SagaDB
+participant "Product Service\n(stock)" as Stock
+database "product_db" as ProductDB
+participant "Payment Service\n(proposed)" as Payment
+database "payment_db\n(proposed)" as PaymentDB
+
+Customer -> Order: POST /v1/orders
+Order -> Stock: POST /v1/products/search\n(check product, price, stock)
+Stock --> Order: product details
+Order -> OrderDB: Save Order(NEW) + items
+Order -> Kafka: OrderCreated(orderId, items, total)
+Order --> Customer: 201 Created, status NEW
+
+Kafka -> Saga: OrderCreated
+Saga -> SagaDB: Create saga(orderId, state=STARTED)
+Saga -> Kafka: ReserveStock(orderId, items)
+Kafka -> Stock: ReserveStock
+
+alt Stock reserved
+  Stock -> ProductDB: Deduct / reserve stock atomically
+  Stock -> Kafka: StockReserved(orderId)
+  Kafka -> Saga: StockReserved
+  Saga -> SagaDB: state=STOCK_RESERVED
+  Saga -> Kafka: MarkOrderPending(orderId)
+  Kafka -> Order: MarkOrderPending
+  Order -> OrderDB: NEW -> PENDING
+  Saga -> Kafka: ChargePayment(orderId, amount)
+  Kafka -> Payment: ChargePayment
+
+  alt Payment succeeds
+    Payment -> PaymentDB: Save payment COMPLETED
+    Payment -> Kafka: PaymentCompleted(orderId)
+    Kafka -> Saga: PaymentCompleted
+    Saga -> SagaDB: state=PAYMENT_COMPLETED
+    Saga -> Kafka: ConfirmOrder(orderId)
+    Kafka -> Order: ConfirmOrder
+    Order -> OrderDB: PENDING -> CONFIRMED
+    Order -> Kafka: OrderConfirmed(orderId)
+    Kafka -> Saga: OrderConfirmed
+    Saga -> SagaDB: state=COMPLETED
+  else Payment fails - compensate
+    Payment -> PaymentDB: Save payment FAILED
+    Payment -> Kafka: PaymentFailed(orderId)
+    Kafka -> Saga: PaymentFailed
+    Saga -> SagaDB: state=COMPENSATING
+    Saga -> Kafka: ReleaseStock(orderId, items)
+    Kafka -> Stock: ReleaseStock
+    Stock -> ProductDB: Restore reserved stock once
+    Stock -> Kafka: StockReleased(orderId)
+    Kafka -> Saga: StockReleased
+    Saga -> Kafka: CancelOrder(orderId)
+    Kafka -> Order: CancelOrder
+    Order -> OrderDB: PENDING -> CANCELLED
+    Order -> Kafka: OrderCancelled(orderId)
+    Kafka -> Saga: OrderCancelled
+    Saga -> SagaDB: state=COMPENSATED
+  end
+else Stock reservation fails
+  Stock -> Kafka: StockReservationFailed(orderId)
+  Kafka -> Saga: StockReservationFailed
+  Saga -> Kafka: CancelOrder(orderId)
+  Kafka -> Order: CancelOrder
+  Order -> OrderDB: NEW -> CANCELLED
+  Order -> Kafka: OrderCancelled(orderId)
+  Kafka -> Saga: OrderCancelled
+  Saga -> SagaDB: state=COMPENSATED
+end
+
+note over Saga,Payment
+  The orchestrator alone chooses the next command from each result event.
+  Proposed: separate command/event topics, 7-day event retention for replay.
+  Persist saga state; use eventId/orderId for idempotent retries and valid state transitions.
+end note
+
+note over Order,Stock
+  Current code has OrderCreated -> product_locked -> Order(PENDING).
+  Payment, compensating commands, and Saga Orchestrator are proposed additions.
+end note
+@enduml

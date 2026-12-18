@@ -1,0 +1,71 @@
+@startuml
+title F11 - Create Order: Saga choreography (proposed extension)
+hide footbox
+autonumber
+skinparam backgroundColor #FFFFFF
+skinparam sequence {
+  ArrowColor #245A81
+  LifeLineBorderColor #8BA6B9
+  ParticipantBorderColor #245A81
+  ParticipantBackgroundColor #EAF4FA
+  GroupBorderColor #8BA6B9
+  GroupBackgroundColor #F8FBFD
+}
+
+actor Customer
+participant "Order Service" as Order
+database "order_db" as OrderDB
+queue "Kafka\n(event topics)" as Kafka
+participant "Product Service\n(stock)" as Stock
+database "product_db" as ProductDB
+participant "Payment Service\n(proposed)" as Payment
+database "payment_db\n(proposed)" as PaymentDB
+
+Customer -> Order: POST /v1/orders
+Order -> Stock: POST /v1/products/search\n(check product, price, stock)
+Stock --> Order: product details
+Order -> OrderDB: Save Order(NEW) + items
+Order -> Kafka: OrderCreated(orderId, items, total)
+Order --> Customer: 201 Created, status NEW
+
+Kafka -> Stock: OrderCreated
+Stock -> ProductDB: Reserve / deduct stock atomically
+Stock -> Kafka: StockReserved(orderId)
+note right of Stock
+  Current code publishes product_locked
+  after ProductService.lock().
+  StockReserved is the proposed name.
+end note
+
+Kafka -> Order: StockReserved
+Order -> OrderDB: NEW -> PENDING
+note right of Order
+  This maps to the current
+  ProductLockedConsumer/changeStatus.
+end note
+Kafka -> Payment: StockReserved
+Payment -> PaymentDB: Create payment attempt
+
+alt Payment succeeds
+  Payment -> PaymentDB: Mark payment COMPLETED
+  Payment -> Kafka: PaymentCompleted(orderId)
+  Kafka -> Order: PaymentCompleted
+  Order -> OrderDB: PENDING -> CONFIRMED
+  Order -> Kafka: OrderConfirmed(orderId)
+else Payment fails
+  Payment -> PaymentDB: Mark payment FAILED
+  Payment -> Kafka: PaymentFailed(orderId)
+  Kafka -> Stock: PaymentFailed
+  Stock -> ProductDB: Release reserved stock once
+  Stock -> Kafka: StockReleased(orderId)
+  Kafka -> Order: StockReleased
+  Order -> OrderDB: PENDING -> CANCELLED
+  Order -> Kafka: OrderCancelled(orderId)
+end
+
+note over Order,Payment
+  Each service handles its own state and events; no central orchestrator.
+  Proposed: separate event topics, 7-day retention for replay.
+  Consumers should be idempotent (eventId/orderId) and validate state transitions.
+end note
+@enduml

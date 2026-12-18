@@ -1,0 +1,79 @@
+@startuml
+title F12 - Create Order: Transactional Outbox + CDC (proposed extension)
+hide footbox
+autonumber
+skinparam backgroundColor #FFFFFF
+skinparam sequence {
+  ArrowColor #245A81
+  LifeLineBorderColor #8BA6B9
+  ParticipantBorderColor #245A81
+  ParticipantBackgroundColor #EAF4FA
+  GroupBorderColor #8BA6B9
+  GroupBackgroundColor #F8FBFD
+}
+
+actor Customer
+participant "Order Service" as Order
+database "order_db\norders + outbox_event" as OrderDB
+participant "Debezium\nOrder connector" as OrderCDC
+queue "Kafka\n(separate event topics)" as Kafka
+participant "Product Service" as Stock
+database "product_db\nproducts + outbox_event" as ProductDB
+participant "Debezium\nProduct connector" as ProductCDC
+participant "Payment Service\n(proposed)" as Payment
+database "payment_db\npayments + outbox_event" as PaymentDB
+participant "Debezium\nPayment connector" as PaymentCDC
+participant "Cleanup job\n(per service)" as Cleanup
+
+note over OrderDB,PaymentDB
+  Each service owns outbox_event(id, aggregate_type, aggregate_id,
+  event_type, payload, created_at) in its own database.
+end note
+
+Customer -> Order: POST /v1/orders
+Order -> OrderDB: BEGIN; save Order(NEW), items;
+Order -> OrderDB: INSERT outbox_event(OrderCreated)
+Order -> OrderDB: COMMIT (one DB transaction)
+Order --> Customer: 201 Created, status NEW
+OrderDB -> OrderCDC: Read committed binlog
+OrderCDC -> Kafka: Publish OrderCreated
+
+Kafka -> Stock: Consume OrderCreated
+Stock -> ProductDB: BEGIN; reserve stock;
+Stock -> ProductDB: INSERT outbox_event(StockReserved)
+Stock -> ProductDB: COMMIT (one DB transaction)
+ProductDB -> ProductCDC: Read committed binlog
+ProductCDC -> Kafka: Publish StockReserved
+
+Kafka -> Payment: Consume StockReserved
+Payment -> PaymentDB: BEGIN; save payment result;
+alt Payment succeeds
+  Payment -> PaymentDB: INSERT outbox_event(PaymentCompleted)
+  Payment -> PaymentDB: COMMIT (one DB transaction)
+  PaymentDB -> PaymentCDC: Read committed binlog
+  PaymentCDC -> Kafka: Publish PaymentCompleted
+  Kafka -> Order: Consume PaymentCompleted
+  Order -> OrderDB: BEGIN; status CONFIRMED + outbox(OrderConfirmed); COMMIT
+else Payment fails
+  Payment -> PaymentDB: INSERT outbox_event(PaymentFailed)
+  Payment -> PaymentDB: COMMIT (one DB transaction)
+  PaymentDB -> PaymentCDC: Read committed binlog
+  PaymentCDC -> Kafka: Publish PaymentFailed
+  Kafka -> Stock: Consume PaymentFailed
+  Stock -> ProductDB: BEGIN; release stock + outbox(StockReleased); COMMIT
+  ProductDB -> ProductCDC: Read committed binlog
+  ProductCDC -> Kafka: Publish StockReleased
+  Kafka -> Order: Consume StockReleased
+  Order -> OrderDB: BEGIN; status CANCELLED + outbox(OrderCancelled); COMMIT
+end
+
+loop Scheduled cleanup (after CDC delivery checkpoint)
+  Cleanup -> OrderDB: Delete outbox rows older than 24h
+  Cleanup -> ProductDB: Delete outbox rows older than 24h
+  Cleanup -> PaymentDB: Delete outbox rows older than 24h
+end
+note over Kafka
+  Topics retain events for 7 days for replay.
+  CDC/consumers may deliver again: use eventId and idempotent handlers.
+end note
+@enduml

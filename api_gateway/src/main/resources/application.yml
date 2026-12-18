@@ -1,0 +1,43 @@
+spring:
+  application:
+    name: api_gateway
+
+  cloud:
+    gateway:
+      server:
+        webflux:
+          routes:
+            - id: order-service
+              uri: lb://order-service
+              predicates:
+                - Path=/v1/orders/**
+
+            - id: product-service
+              uri: lb://product-service
+              predicates:
+                - Path=/v1/products/**
+
+            - id: auth-service
+              uri: lb://auth-service
+              predicates:
+                - Path=/v1/auth/**, /v1/users/**
+
+  security:
+    oauth2:
+      resourceserver:
+        jwt:
+          issuer-uri: http://localhost:8080/realms/ecommerce_microservices
+          jwk-set-uri: http://localhost:8080/realms/ecommerce_microservices/protocol/openid-connect/certs
+
+logging:
+  level:
+    root: info
+#    org.springframework.security: DEBUG
+
+eureka:
+  client:
+    service-url:
+      defaultZone: http://localhost:8761/eureka/
+
+server:
+  port: 8085
