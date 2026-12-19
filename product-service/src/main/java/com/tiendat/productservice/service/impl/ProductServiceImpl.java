@@ -1,5 +1,9 @@
 package com.tiendat.productservice.service.impl;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import com.tiendat.productservice.dto.event.StockReleasedEvent;
+import com.tiendat.productservice.dto.event.StockReservationSnapshot;
 import com.tiendat.productservice.dto.request.CreateProductReq;
 import com.tiendat.productservice.dto.request.LockProductItem;
 import com.tiendat.productservice.dto.request.LockProductRequest;
@@ -15,12 +19,16 @@ import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 import org.springframework.cache.annotation.Cacheable;
+import org.springframework.data.redis.core.StringRedisTemplate;
+import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
@@ -32,6 +40,10 @@ public class ProductServiceImpl implements ProductService {
     private final CategoryRepository categoryRepository;
     private final ProductMapper productMapper;
     private final RedissonClient redissonClient;
+    private final StringRedisTemplate redisTemplate;
+    private final ObjectMapper objectMapper;
+    private final TransactionTemplate transactionTemplate;
+    private final KafkaTemplate<String, Object> kafkaTemplate;
 
     @Override
     public Product create(CreateProductReq req) {
@@ -70,7 +82,7 @@ public class ProductServiceImpl implements ProductService {
 
         String lockKey = "lock:products" + String.join(",", sortedIds);
         // default MySQL: 151 connections trong Connection Pool
-        // default: 10.000 connections
+        // default: 10.000 connections  Redis
         RLock lock = redissonClient.getLock(lockKey); // Always Multi lock
         try {
             if (lock.tryLock(10, 5, TimeUnit.SECONDS)) {
@@ -87,6 +99,11 @@ public class ProductServiceImpl implements ProductService {
                     product.setStock(product.getStock() - productMap.get(product.getId()));
                 });
                 productRepository.saveAll(products);
+
+                if(req.getOrderId() != null && !req.getOrderId().isBlank()) {
+                    saveReservationSnapshot(items, req.getOrderId());
+                }
+
             } else {
                 throw new RuntimeException("Server busy, please try again later");
             }
@@ -107,5 +124,78 @@ public class ProductServiceImpl implements ProductService {
                 .orElseThrow(() -> new RuntimeException("Not found"));
     }
 
+    @Override
+    public void releaseStock(String orderId) {
+        String lockKey = "lock:release_stock:" + orderId;
+        RLock lock = redissonClient.getLock(lockKey);
+        boolean released = false;
 
+        try {
+            if (!lock.tryLock(10, 5, TimeUnit.SECONDS)) {
+                throw new IllegalStateException("Không thể lấy lock hoàn kho cho orderId=" + orderId);
+            }
+
+            String key = "stock_reservation:" + orderId;
+            String json = redisTemplate.opsForValue().get(key);
+            if (json == null || json.isBlank()) {
+                throw new IllegalStateException("Không tìm thấy stock reservation snapshot cho orderId=" + orderId);
+            }
+
+            StockReservationSnapshot snapshot = objectMapper.readValue(json, StockReservationSnapshot.class);
+
+            if (!"RESERVED".equals(snapshot.getStatus())) {
+                return;
+            }
+
+            transactionTemplate.executeWithoutResult(status -> {
+                Map<String, Integer> qtyMap = snapshot.getItems().stream()
+                        .collect(Collectors.toMap(LockProductItem::getProductId, LockProductItem::getQuantity));
+
+                List<Product> products = productRepository.findByIdInAndIsDeletedFalse(new ArrayList<>(qtyMap.keySet()));
+                if (products.size() != qtyMap.size()) {
+                    throw new IllegalStateException("Thiếu sản phẩm khi hoàn kho cho orderId=" + orderId);
+                }
+
+                products.forEach(p -> p.setStock(p.getStock() + qtyMap.get(p.getId())));
+                productRepository.saveAll(products);
+            });
+
+            snapshot.setStatus("RELEASED");
+            redisTemplate.opsForValue().set(key, objectMapper.writeValueAsString(snapshot));
+            released = true;
+
+        } catch (InterruptedException ex) {
+            Thread.currentThread().interrupt();
+            throw new IllegalStateException("Bị gián đoạn khi đợi lock hoàn kho cho orderId=" + orderId, ex);
+        } catch (JsonProcessingException ex) {
+            throw new IllegalStateException("Lỗi JSON snapshot Redis cho orderId=" + orderId, ex);
+        } finally {
+            if (lock.isHeldByCurrentThread()) {
+                lock.unlock();
+            }
+        }
+
+        if (released) {
+            StockReleasedEvent event = StockReleasedEvent.builder()
+                    .eventId(UUID.randomUUID().toString())
+                    .orderId(orderId)
+                    .build();
+            kafkaTemplate.send("stock_released", orderId, event);
+        }
+    }
+
+    private void saveReservationSnapshot(List<LockProductItem> items, String orderId){
+        String key = "stock_reservation:" + orderId;
+        StockReservationSnapshot snapshot = StockReservationSnapshot.builder()
+                .items(items)
+                .orderId(orderId)
+                .status("RESERVED")
+                .build();
+
+        try {
+            redisTemplate.opsForValue().set(key, objectMapper.writeValueAsString(snapshot));
+        } catch (JsonProcessingException e) {
+            throw new RuntimeException("Không thể lưu snapshot Redis cho orderId=" + orderId, e);
+        }
+    }
 }

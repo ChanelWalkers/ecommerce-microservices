@@ -7,23 +7,30 @@ import com.tiendat.orderservice.dto.response.OrderItemResponse;
 import com.tiendat.orderservice.dto.response.OrderResponse;
 import com.tiendat.orderservice.entity.Order;
 import com.tiendat.orderservice.entity.OrderItem;
+import com.tiendat.orderservice.event.OrderCancelledEvent;
+import com.tiendat.orderservice.event.OrderConfirmedEvent;
+import com.tiendat.orderservice.event.OrderCreatedEvent;
+import com.tiendat.orderservice.event.OrderItemEventResponse;
 import com.tiendat.orderservice.exception.BusinessException;
 import com.tiendat.orderservice.mapper.OrderMapper;
 import com.tiendat.orderservice.repository.OrderItemRepository;
 import com.tiendat.orderservice.repository.OrderRepository;
 import com.tiendat.orderservice.service.OrderService;
 import lombok.RequiredArgsConstructor;
+import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionTemplate;
 
-import java.util.ArrayList;
-import java.util.List;
-import java.util.Map;
+import java.util.*;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
 @Service
+@Slf4j
 @RequiredArgsConstructor
 public class OrderServiceImpl implements OrderService {
     private final OrderRepository orderRepository;
@@ -31,39 +38,16 @@ public class OrderServiceImpl implements OrderService {
     private final ProductClient productClient;
     private final OrderItemRepository orderItemRepository;
     private final KafkaTemplate<String, Object> kafkaTemplate;
+    private final TransactionTemplate transactionTemplate;
 
     @Override
     @Transactional
     public OrderResponse createOrder(CreateOrderRequest request) {
-//        List<String> productIds = request.getItems().stream()
-//                .map(CreateOrderItemRequest::getProductId)
-//                .distinct()
-//                .toList();
-//
-//        List<ProductDTO> productDtoList = productClient.getProductByIds(new ProductFilter(productIds));
-//
-//        Map<String, ProductDTO> mapProductDTO = productDtoList.stream()
-//                .collect(Collectors.toMap(ProductDTO::getId, Function.identity()));
-//
-//        for (CreateOrderItemRequest orderItem : request.getItems()) {
-//            if (!mapProductDTO.containsKey(orderItem.getProductId())) {
-//                throw new BusinessException("Không tìm thấy sản phẩm với id = " + orderItem.getProductId());
-//            }
-//        }
-//
-//        LockProductRequest lockRequest = new LockProductRequest(
-//                request.getItems().stream()
-//                        .map(i -> new LockProductItem(i.getProductId(), i.getQuantity()))
-//                        .toList()
-//        );
-//
-//        productClient.lock(lockRequest);
-//
-//        return saveOrderToDatabase(request, mapProductDTO);
-        List<String> productIds = request.getItems().stream()
-                .map(CreateOrderItemRequest::getProductId)
-                .distinct()
-                .toList();
+        Map<String, Integer> quantityByProductId = new LinkedHashMap<>();
+        for (CreateOrderItemRequest item : request.getItems()) {
+            quantityByProductId.merge(item.getProductId(), item.getQuantity(), Integer::sum);
+        }
+        List<String> productIds = new ArrayList<>(quantityByProductId.keySet());
 
         List<ProductDTO> productDtoList = productClient.getProductByIds(new ProductFilter(productIds));
 
@@ -80,26 +64,30 @@ public class OrderServiceImpl implements OrderService {
 
         List<OrderItem> orderItems = new ArrayList<>();
         int totalAmount = 0;
-        for (CreateOrderItemRequest orderItem : request.getItems()) {
-            if (!mapProductDTO.containsKey(orderItem.getProductId())) {
-                throw new BusinessException("Khong tim thay san pham voi id = " + orderItem.getProductId());
+        for (Map.Entry<String, Integer> entry : quantityByProductId.entrySet()) {
+            String productId = entry.getKey();
+            int totalQty = entry.getValue();
+
+            ProductDTO productDTO = mapProductDTO.get(productId);
+            if (productDTO == null) {
+                throw new BusinessException("Khong tim thay san pham voi id = " + productId);
             }
-            ProductDTO productDTO = mapProductDTO.get(orderItem.getProductId());
-            if (orderItem.getQuantity() > productDTO.getStock()) {
-                throw new BusinessException("Product with id = " + orderItem.getProductId() + " not enough");
+            if (totalQty > productDTO.getStock()) {
+                throw new BusinessException("Product with id = " + productId + " not enough");
             }
-            Integer price = productDTO.getPrice();
+
             OrderItem item = new OrderItem();
-            item.setPrice(price);
-            item.setOrder(order);
-            item.setQuantity(orderItem.getQuantity());
-            item.setProductId(orderItem.getProductId());
+            item.setProductId(productId);
+            item.setQuantity(totalQty);
+            item.setPrice(productDTO.getPrice());
             item.setIsDeleted(Boolean.FALSE);
+            item.setOrder(order);
+
             orderItems.add(item);
-            totalAmount += (price * orderItem.getQuantity());
+            totalAmount += productDTO.getPrice() * totalQty;
         }
 
-        orderItemRepository.saveAll(orderItems);
+//        orderItemRepository.saveAll(orderItems);
         order.setItems(orderItems);
         order.setTotalAmount(totalAmount);
 
@@ -122,7 +110,40 @@ public class OrderServiceImpl implements OrderService {
                 .totalAmount(orderCreated.getTotalAmount())
                 .items(orderItemResponses)
                 .build();
-        kafkaTemplate.send("order_created", response);
+
+        String key = orderCreated.getId();
+        List<OrderItemEventResponse> items = orderItems.stream()
+                .map(it -> OrderItemEventResponse.builder()
+                        .productId(it.getProductId())
+                        .quantity(it.getQuantity())
+                        .price(it.getPrice())
+                        .build())
+                .toList();
+
+        OrderCreatedEvent event = OrderCreatedEvent.builder()
+                .eventId(UUID.randomUUID().toString())
+                .orderId(orderCreated.getId())
+                .items(items)
+                .totalAmount(totalAmount)
+                .build();
+
+        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+            @Override
+            public void afterCommit() {
+                try {
+                    kafkaTemplate.send("order_created", key, event)
+                            .whenComplete((result, error) -> {
+                                if (error != null) {
+                                    log.error("Failed to publish OrderCreated for orderId={}, eventId={}",
+                                            key, event.eventId(), error);
+                                }
+                            });
+                } catch (RuntimeException error) {
+                    log.error("Failed to publish OrderCreated for orderId={}, eventId={}",
+                            key, event.eventId(), error);
+                }
+            }
+        });
         return response;
     }
 
@@ -138,9 +159,61 @@ public class OrderServiceImpl implements OrderService {
     public void changeStatus(ProductLockedRequest request) {
         Order order = orderRepository.findByIdAndIsDeletedFalse(request.getOrderId())
                 .orElseThrow(() -> new BusinessException("Order not found"));
-
+        if (!"NEW".equals(order.getStatus())) {
+            return;
+        }
         order.setStatus("PENDING");
         orderRepository.save(order);
+    }
+
+    @Override
+    public void confirmOrder(String orderId) {
+        Boolean updated = transactionTemplate.execute(status -> {
+            Order order = orderRepository.findByIdAndIsDeletedFalse(orderId)
+                    .orElseThrow(() -> new BusinessException("Order not found"));
+
+            if (!"PENDING".equals(order.getStatus())) {
+                return false;
+            }
+
+            order.setStatus("CONFIRMED");
+            orderRepository.save(order);
+            return true;
+        });
+
+        if (Boolean.TRUE.equals(updated)) {
+            OrderConfirmedEvent event = OrderConfirmedEvent.builder()
+                    .eventId(UUID.randomUUID().toString())
+                    .orderId(orderId)
+                    .build();
+            kafkaTemplate.send("order_confirmed", orderId, event);
+        }
+
+
+    }
+
+    @Override
+    public void cancelOrder(String orderId) {
+        Boolean updated = transactionTemplate.execute(status -> {
+            Order order = orderRepository.findByIdAndIsDeletedFalse(orderId)
+                    .orElseThrow(() -> new BusinessException("Order not found"));
+
+            if (!"PENDING".equals(order.getStatus())) {
+                return false;
+            }
+
+            order.setStatus("CANCELLED");
+            orderRepository.save(order);
+            return true;
+        });
+
+        if (Boolean.TRUE.equals(updated)) {
+            OrderCancelledEvent event = OrderCancelledEvent.builder()
+                    .eventId(UUID.randomUUID().toString())
+                    .orderId(orderId)
+                    .build();
+            kafkaTemplate.send("order_cancelled", orderId, event);
+        }
     }
 
     @Transactional

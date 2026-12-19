@@ -12,4 +12,5 @@ public interface ProductService {
     List<Product> search(ProductFilter productFilter);
     void lock(LockProductRequest req);
     Product getById(String id);
+    void releaseStock(String orderId);
 }

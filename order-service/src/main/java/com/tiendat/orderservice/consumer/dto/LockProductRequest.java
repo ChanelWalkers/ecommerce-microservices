@@ -16,4 +16,5 @@ import java.util.List;
 public class LockProductRequest {
     @NotEmpty
     private List<LockProductItem> items;
+    private String orderId;
 }

@@ -8,4 +8,6 @@ public interface OrderService {
     OrderResponse createOrder(CreateOrderRequest request);
     OrderResponse getOrderById(String orderId);
     void changeStatus(ProductLockedRequest request);
+    void confirmOrder(String orderId);
+    void cancelOrder(String orderId);
 }
