@@ -48,7 +48,7 @@ public class OrderCreatedConsumer {
 
         productService.lock(new LockProductRequest(productItems, response.orderId()));
 
-        kafkaTemplate.send("product_locked", new ProductLockedEvent(response.orderId()));
+//        kafkaTemplate.send("product_locked", new ProductLockedEvent(response.orderId()));
 
         log.info("order created: {}", response);
     }

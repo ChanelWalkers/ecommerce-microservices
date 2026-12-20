@@ -7,4 +7,5 @@ import lombok.Setter;
 @Setter
 public class ProductLockedRequest {
     private String orderId;
+    private String eventId;
 }

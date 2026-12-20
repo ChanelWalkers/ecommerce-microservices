@@ -8,10 +8,13 @@ import com.tiendat.productservice.dto.request.CreateProductReq;
 import com.tiendat.productservice.dto.request.LockProductItem;
 import com.tiendat.productservice.dto.request.LockProductRequest;
 import com.tiendat.productservice.dto.request.ProductFilter;
+import com.tiendat.productservice.entity.OutboxEvent;
 import com.tiendat.productservice.entity.Product;
+import com.tiendat.productservice.event.ProductLockedEvent;
 import com.tiendat.productservice.exception.ApplicationException;
 import com.tiendat.productservice.mapper.ProductMapper;
 import com.tiendat.productservice.repository.CategoryRepository;
+import com.tiendat.productservice.repository.OutboxRepository;
 import com.tiendat.productservice.repository.ProductRepository;
 import com.tiendat.productservice.service.ProductService;
 import lombok.RequiredArgsConstructor;
@@ -25,6 +28,7 @@ import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -44,6 +48,7 @@ public class ProductServiceImpl implements ProductService {
     private final ObjectMapper objectMapper;
     private final TransactionTemplate transactionTemplate;
     private final KafkaTemplate<String, Object> kafkaTemplate;
+    private final OutboxRepository outboxRepository;
 
     @Override
     public Product create(CreateProductReq req) {
@@ -101,8 +106,35 @@ public class ProductServiceImpl implements ProductService {
                 productRepository.saveAll(products);
 
                 if(req.getOrderId() != null && !req.getOrderId().isBlank()) {
+                    String payload;
+
+                    String eventId = UUID.randomUUID().toString();
+
+                    ProductLockedEvent event = ProductLockedEvent.builder()
+                            .eventId(eventId)
+                            .orderId(req.getOrderId())
+                            .build();
+
+                    try {
+                        payload = objectMapper.writeValueAsString(event);
+                    } catch (JsonProcessingException e) {
+                        throw new IllegalStateException("Lỗi serialize ProductLockedEvent cho orderId=" + req.getOrderId(), e);
+                    }
+
+                    OutboxEvent outboxEvent = OutboxEvent.builder()
+                            .id(eventId)
+                            .aggregateId(req.getOrderId())
+                            .eventType("product_locked")
+                            .createdAt(LocalDateTime.now())
+                            .aggregateType("PRODUCT")
+                            .payload(payload)
+                            .build();
+
+                    outboxRepository.save(outboxEvent);
                     saveReservationSnapshot(items, req.getOrderId());
                 }
+
+
 
             } else {
                 throw new RuntimeException("Server busy, please try again later");

@@ -1,12 +1,18 @@
 package com.tiendat.orderservice.service.impl;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
+import com.fasterxml.jackson.databind.ObjectMapper;
 import com.tiendat.orderservice.clients.ProductClient;
 import com.tiendat.orderservice.dto.ProductDTO;
-import com.tiendat.orderservice.dto.request.*;
+import com.tiendat.orderservice.dto.request.CreateOrderItemRequest;
+import com.tiendat.orderservice.dto.request.CreateOrderRequest;
+import com.tiendat.orderservice.dto.request.ProductFilter;
+import com.tiendat.orderservice.dto.request.ProductLockedRequest;
 import com.tiendat.orderservice.dto.response.OrderItemResponse;
 import com.tiendat.orderservice.dto.response.OrderResponse;
 import com.tiendat.orderservice.entity.Order;
 import com.tiendat.orderservice.entity.OrderItem;
+import com.tiendat.orderservice.entity.OutboxEvent;
 import com.tiendat.orderservice.event.OrderCancelledEvent;
 import com.tiendat.orderservice.event.OrderConfirmedEvent;
 import com.tiendat.orderservice.event.OrderCreatedEvent;
@@ -15,16 +21,16 @@ import com.tiendat.orderservice.exception.BusinessException;
 import com.tiendat.orderservice.mapper.OrderMapper;
 import com.tiendat.orderservice.repository.OrderItemRepository;
 import com.tiendat.orderservice.repository.OrderRepository;
+import com.tiendat.orderservice.repository.OutboxRepository;
 import com.tiendat.orderservice.service.OrderService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Service;
-import org.springframework.transaction.support.TransactionSynchronization;
-import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.transaction.support.TransactionTemplate;
 
+import java.time.LocalDateTime;
 import java.util.*;
 import java.util.function.Function;
 import java.util.stream.Collectors;
@@ -39,6 +45,8 @@ public class OrderServiceImpl implements OrderService {
     private final OrderItemRepository orderItemRepository;
     private final KafkaTemplate<String, Object> kafkaTemplate;
     private final TransactionTemplate transactionTemplate;
+    private final OutboxRepository outboxRepository;
+    private final ObjectMapper objectMapper;
 
     @Override
     @Transactional
@@ -111,7 +119,6 @@ public class OrderServiceImpl implements OrderService {
                 .items(orderItemResponses)
                 .build();
 
-        String key = orderCreated.getId();
         List<OrderItemEventResponse> items = orderItems.stream()
                 .map(it -> OrderItemEventResponse.builder()
                         .productId(it.getProductId())
@@ -120,30 +127,33 @@ public class OrderServiceImpl implements OrderService {
                         .build())
                 .toList();
 
+        String eventId = UUID.randomUUID().toString();
+
         OrderCreatedEvent event = OrderCreatedEvent.builder()
-                .eventId(UUID.randomUUID().toString())
+                .eventId(eventId)
                 .orderId(orderCreated.getId())
                 .items(items)
                 .totalAmount(totalAmount)
                 .build();
 
-        TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
-            @Override
-            public void afterCommit() {
-                try {
-                    kafkaTemplate.send("order_created", key, event)
-                            .whenComplete((result, error) -> {
-                                if (error != null) {
-                                    log.error("Failed to publish OrderCreated for orderId={}, eventId={}",
-                                            key, event.eventId(), error);
-                                }
-                            });
-                } catch (RuntimeException error) {
-                    log.error("Failed to publish OrderCreated for orderId={}, eventId={}",
-                            key, event.eventId(), error);
-                }
-            }
-        });
+        String payload;
+
+        try {
+            payload = objectMapper.writeValueAsString(event);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Lỗi serialize OrderCreatedEvent cho orderId=" + orderCreated.getId(), e);
+        }
+
+        OutboxEvent outboxEvent = OutboxEvent.builder()
+                .id(eventId)
+                .aggregateType("Order")
+                .aggregateId(orderCreated.getId())
+                .eventType("order_created")
+                .payload(payload)
+                .createdAt(LocalDateTime.now())
+                .build();
+
+        outboxRepository.save(outboxEvent);
         return response;
     }
 
@@ -178,16 +188,32 @@ public class OrderServiceImpl implements OrderService {
 
             order.setStatus("CONFIRMED");
             orderRepository.save(order);
-            return true;
-        });
-
-        if (Boolean.TRUE.equals(updated)) {
+            String eventId = UUID.randomUUID().toString();
             OrderConfirmedEvent event = OrderConfirmedEvent.builder()
-                    .eventId(UUID.randomUUID().toString())
+                    .eventId(eventId)
                     .orderId(orderId)
                     .build();
-            kafkaTemplate.send("order_confirmed", orderId, event);
-        }
+
+            String payload;
+
+            try {
+                payload = objectMapper.writeValueAsString(event);
+            }catch (JsonProcessingException ex) {
+                throw new IllegalStateException("Lỗi serialize OrderConfirmedEvent cho orderId=" + orderId, ex);
+            }
+
+            OutboxEvent outboxEvent = OutboxEvent.builder()
+                    .aggregateId(orderId)
+                    .id(eventId)
+                    .aggregateType("ORDER")
+                    .eventType("order_confirmed")
+                    .createdAt(LocalDateTime.now())
+                    .payload(payload)
+                    .build();
+
+            outboxRepository.save(outboxEvent);
+            return true;
+        });
 
 
     }
